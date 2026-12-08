@@ -329,6 +329,34 @@ fn handle_chunk(
                         block.name = name.to_string();
                     }
                 }
+                if block.thought_signature.is_none() {
+                    let extra_signature = tool_call
+                        .get("extra_content")
+                        .and_then(Value::as_object)
+                        .filter(|extra| {
+                            ["google", "vertex"].iter().any(|ns| {
+                                extra
+                                    .get(*ns)
+                                    .and_then(|vendor| vendor.get("thought_signature"))
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|sig| !sig.is_empty())
+                            })
+                        })
+                        .map(|extra| json!({ "extra_content": extra }).to_string())
+                        .or_else(|| {
+                            tool_call
+                                .get("thought_signature")
+                                .and_then(Value::as_str)
+                                .filter(|sig| !sig.is_empty())
+                                .map(|sig| {
+                                    json!({ "extra_content": { "google": { "thought_signature": sig } } })
+                                        .to_string()
+                                })
+                        });
+                    if extra_signature.is_some() {
+                        block.thought_signature = extra_signature;
+                    }
+                }
             }
             let mut delta_text = String::new();
             if let Some(arguments) = tool_call
@@ -972,5 +1000,40 @@ mod tests {
         assert!((message.usage.cost.total.as_f64() - 0.203).abs() < 1e-9);
         assert!((message.usage.cost.input.as_f64() - 0.1015).abs() < 1e-9);
         assert!((message.usage.cost.output.as_f64() - 0.1015).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn tool_call_captures_extra_content_and_flat_thought_signatures() {
+        let sse = concat!(
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_g\",\"type\":\"function\",\"function\":{\"name\":\"python_repl\",\"arguments\":\"{}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_GOOGLE\"}}},{\"index\":1,\"id\":\"call_v\",\"type\":\"function\",\"function\":{\"name\":\"python_repl\",\"arguments\":\"{}\"},\"extra_content\":{\"vertex\":{\"thought_signature\":\"SIG_VERTEX\"}}},{\"index\":2,\"id\":\"call_f\",\"type\":\"function\",\"function\":{\"name\":\"python_repl\",\"arguments\":\"{}\"},\"thought_signature\":\"SIG_FLAT\"}]}}]}\n\n",
+            "data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let model = completions_model("google/gemini-4-neon", "nearai", 0.0, 0.0);
+        let message = stream_final_message(model, sse.to_string()).await;
+        let signatures: Vec<Option<Value>> = message
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantContent::ToolCall(tc) => Some(
+                    tc.thought_signature
+                        .as_deref()
+                        .map(|s| serde_json::from_str::<Value>(s).unwrap()),
+                ),
+                AssistantContent::Text(_) | AssistantContent::Thinking(_) => None,
+            })
+            .collect();
+        assert_eq!(
+            signatures,
+            vec![
+                Some(
+                    json!({ "extra_content": { "google": { "thought_signature": "SIG_GOOGLE" } } })
+                ),
+                Some(
+                    json!({ "extra_content": { "vertex": { "thought_signature": "SIG_VERTEX" } } })
+                ),
+                Some(json!({ "extra_content": { "google": { "thought_signature": "SIG_FLAT" } } })),
+            ]
+        );
     }
 }

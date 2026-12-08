@@ -220,14 +220,27 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                         "tool_calls".into(),
                         json!(tool_calls
                             .iter()
-                            .map(|tool_call| json!({
-                                "id": tool_call.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tool_call.name,
-                                    "arguments": serde_json::Value::Object(tool_call.arguments.clone()).to_string(),
-                                },
-                            }))
+                            .map(|tool_call| {
+                                let mut call = Map::new();
+                                call.insert("id".into(), json!(tool_call.id));
+                                call.insert("type".into(), json!("function"));
+                                call.insert(
+                                    "function".into(),
+                                    json!({
+                                        "name": tool_call.name,
+                                        "arguments": serde_json::Value::Object(tool_call.arguments.clone()).to_string(),
+                                    }),
+                                );
+                                if let Some(extra_content) = tool_call
+                                    .thought_signature
+                                    .as_deref()
+                                    .and_then(|signature| serde_json::from_str::<Value>(signature).ok())
+                                    .and_then(|value| value.get("extra_content").cloned())
+                                {
+                                    call.insert("extra_content".into(), extra_content);
+                                }
+                                Value::Object(call)
+                            })
                             .collect::<Vec<_>>()),
                     );
                     let reasoning_details: Vec<Value> = tool_calls
@@ -236,7 +249,8 @@ pub fn convert_messages(model: &Model, context: &Context, compat: &ResolvedCompa
                             tool_call
                                 .thought_signature
                                 .as_ref()
-                                .and_then(|signature| serde_json::from_str(signature).ok())
+                                .and_then(|signature| serde_json::from_str::<Value>(signature).ok())
+                                .filter(|value| value.get("extra_content").is_none())
                         })
                         .collect();
                     if !reasoning_details.is_empty() && replay_reasoning_details.is_empty() {
@@ -922,5 +936,67 @@ mod tests {
             },
             ..model("openrouter", 0.0, 0.0)
         }
+    }
+
+    #[test]
+    fn tool_call_replays_extra_content_without_affecting_reasoning_details() {
+        let model = model("nearai", 0.0, 0.0);
+        let mut assistant =
+            crate::event_stream::initial_assistant_message(&model.api, &model.provider, &model.id);
+        assistant.content = vec![
+            AssistantContent::ToolCall(ToolCall {
+                id: "call_google".into(),
+                name: "python_repl".into(),
+                arguments: Map::default(),
+                thought_signature: Some(
+                    json!({ "extra_content": { "google": { "thought_signature": "SIG_G" } } })
+                        .to_string(),
+                ),
+                rest: Map::default(),
+            }),
+            AssistantContent::ToolCall(ToolCall {
+                id: "call_or".into(),
+                name: "python_repl".into(),
+                arguments: Map::default(),
+                thought_signature: Some(
+                    json!({ "type": "reasoning.encrypted", "id": "call_or", "data": "ENC_OR" })
+                        .to_string(),
+                ),
+                rest: Map::default(),
+            }),
+        ];
+        assistant.stop_reason = StopReason::ToolUse;
+        let replay = convert_messages(
+            &model,
+            &Context {
+                system_prompt: None,
+                messages: vec![crate::types::Message::Assistant(assistant)],
+                tools: None,
+            },
+            &crate::providers::openai_completions::get_compat(&model),
+        );
+        assert_eq!(
+            replay[0],
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [
+                    {
+                        "id": "call_google",
+                        "type": "function",
+                        "function": { "name": "python_repl", "arguments": "{}" },
+                        "extra_content": { "google": { "thought_signature": "SIG_G" } },
+                    },
+                    {
+                        "id": "call_or",
+                        "type": "function",
+                        "function": { "name": "python_repl", "arguments": "{}" },
+                    },
+                ],
+                "reasoning_details": [
+                    { "type": "reasoning.encrypted", "id": "call_or", "data": "ENC_OR" },
+                ],
+            })
+        );
     }
 }
